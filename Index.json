@@ -1,0 +1,19 @@
+
+  "timeBlocks": [
+    { "start": "09:00", "end": "09:40" },
+    { "start": "09:40", "end": "10:20" },
+    { "start": "10:20", "end": "11:00" },
+    { "start": "11:00", "end": "11:40" },
+    { "start": "11:40", "end": "12:15" },
+    { "start": "12:15", "end": "12:35" },
+    { "start": "12:35", "end": "13:00" }
+  ],
+
+  "weeklySchedule": {
+    "1": ["Hadith", "Lfdhy", "Biology", "Math", "English", "Prayer", "Step"],
+    "2": ["Math", "PE", "Computer", "Money", "Biology", "Prayer", "Kmy"],
+    "3": ["Math", "Arabic", "English", "Physics", "Hadith", "Prayer", "Geography"],
+    "4": ["Mechanical", "Arabic", "Math", "Geography", "English", "Prayer", "Physics"],
+    "5": ["Math", "Arabic", "Geography", "English", "Physics", "Prayer", "Computer"]
+  }
+}
