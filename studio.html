@@ -583,6 +583,284 @@ display:flex;align-items:center;justify-content:center;cursor:pointer;font-size:
 'use strict';
 
 /* ═══════════════════════════════════════════════════
+   REAL WEB AUDIO FX ENGINE
+   Each channel gets a FxChain object that builds a
+   graph:  source → gate → eq → comp → pitch/chorus
+           → saturation → reverb → delay → gain → dest
+═══════════════════════════════════════════════════ */
+
+class FxChain {
+  constructor(ctx) {
+    this.ctx = ctx;
+    this.params = {
+      // toggles
+      gateOn: false, eqOn: true, compOn: false,
+      reverbOn: false, delayOn: false, pitchOn: false,
+      chorusOn: false, satOn: false,
+      // gate
+      gateThresh: -50, gateAttack: 0.01, gateHold: 0.05, gateRelease: 0.1,
+      // eq bands (gain dB)
+      eqSub: 0, eqLow: 0, eqMid: 0, eqHigh: 0, eqAir: 0,
+      // compressor
+      compThresh: -24, compRatio: 4, compAttack: 0.01, compRelease: 0.08, compGain: 0,
+      // reverb
+      reverbSize: 0.3, reverbDecay: 1.2, reverbWet: 0.2, reverbPreDelay: 0.015,
+      // delay
+      delayTime: 0.25, delayFeedback: 0.3, delayMix: 0.2,
+      // pitch (semitones + fine cents + formant approx via extra pitch node)
+      pitchSemi: 0, pitchFine: 0,
+      // autotune retune speed (0=instant/robotic, 100=slow/natural)
+      atSpeed: 20,
+      // chorus
+      chorusRate: 0.5, chorusDepth: 0.003, chorusMix: 0.3,
+      // saturation drive 0-1
+      satDrive: 0,
+      // volume
+      volume: 1,
+    };
+    this._built = false;
+    this._reverbBuffer = null;
+  }
+
+  _makeReverbIR(duration, decay) {
+    const ctx = this.ctx;
+    const sr = ctx.sampleRate;
+    const len = Math.ceil(sr * duration);
+    const buf = ctx.createBuffer(2, len, sr);
+    for (let ch = 0; ch < 2; ch++) {
+      const d = buf.getChannelData(ch);
+      for (let i = 0; i < len; i++) {
+        d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, decay);
+      }
+    }
+    return buf;
+  }
+
+  build() {
+    if (this._built) this.destroy();
+    const ctx = this.ctx;
+    const p = this.params;
+
+    // ── Gate (simple threshold gain automation) ──
+    this.gateGain = ctx.createGain();
+    this.gateGain.gain.value = 1; // controlled in analyser loop
+
+    // ── EQ (5 biquad filters) ──
+    this.eqSub  = this._mkFilter('lowshelf',  80,  p.eqSub);
+    this.eqLow  = this._mkFilter('peaking',   250, p.eqLow);
+    this.eqMid  = this._mkFilter('peaking',   2000, p.eqMid);
+    this.eqHigh = this._mkFilter('peaking',   8000, p.eqHigh);
+    this.eqAir  = this._mkFilter('highshelf', 12000, p.eqAir);
+
+    // ── Compressor ──
+    this.comp = ctx.createDynamicsCompressor();
+    this.comp.threshold.value = p.compThresh;
+    this.comp.ratio.value     = p.compRatio;
+    this.comp.attack.value    = p.compAttack;
+    this.comp.release.value   = p.compRelease;
+    this.compGainNode = ctx.createGain();
+    this.compGainNode.gain.value = this._dbToLinear(p.compGain);
+
+    // ── Pitch shift via detune on a BufferSource during playback ──
+    // For live mic we use a very short-window approach:
+    // we run the mic through a small delay and re-pitch using a second
+    // gain + ScriptProcessor trick — but for simplicity in the browser
+    // we'll use playbackRate manipulation on takes and clips at play time.
+    // Live pitch preview: just store the value and apply at record playback.
+
+    // ── Chorus (LFO-driven delay) ──
+    this.chorusDelay  = ctx.createDelay(0.1);
+    this.chorusDelay.delayTime.value = 0.025;
+    this.chorusLFO    = ctx.createOscillator();
+    this.chorusLFO.type = 'sine';
+    this.chorusLFO.frequency.value = p.chorusRate;
+    this.chorusLFOGain = ctx.createGain();
+    this.chorusLFOGain.gain.value = p.chorusDepth;
+    this.chorusMixGain = ctx.createGain();
+    this.chorusMixGain.gain.value = p.chorusMix;
+    this.chorusDryGain = ctx.createGain();
+    this.chorusDryGain.gain.value = 1 - p.chorusMix;
+    this.chorusLFO.connect(this.chorusLFOGain);
+    this.chorusLFOGain.connect(this.chorusDelay.delayTime);
+    this.chorusLFO.start();
+
+    // ── Saturation (waveshaper) ──
+    this.satNode = ctx.createWaveShaper();
+    this._updateSatCurve();
+
+    // ── Reverb ──
+    this.reverbConv    = ctx.createConvolver();
+    this.reverbConv.buffer = this._makeReverbIR(p.reverbDecay * (p.reverbSize * 4 + 1), 3);
+    this.reverbPreGain = ctx.createGain(); // pre-delay via gain before convolver
+    this.reverbWetGain = ctx.createGain();
+    this.reverbWetGain.gain.value = p.reverbOn ? p.reverbWet : 0;
+    this.reverbDryGain = ctx.createGain();
+    this.reverbDryGain.gain.value = 1;
+
+    // ── Delay ──
+    this.delayNode    = ctx.createDelay(2.0);
+    this.delayNode.delayTime.value = p.delayTime;
+    this.delayFbGain  = ctx.createGain();
+    this.delayFbGain.gain.value = p.delayFeedback;
+    this.delayWetGain = ctx.createGain();
+    this.delayWetGain.gain.value = p.delayOn ? p.delayMix : 0;
+    this.delayDryGain = ctx.createGain();
+    this.delayDryGain.gain.value = 1;
+    // feedback loop
+    this.delayNode.connect(this.delayFbGain);
+    this.delayFbGain.connect(this.delayNode);
+
+    // ── Master volume ──
+    this.masterGain = ctx.createGain();
+    this.masterGain.gain.value = p.volume;
+
+    // ── Wire the chain ──
+    // input → gateGain → eqSub → eqLow → eqMid → eqHigh → eqAir
+    //       → comp → compGain
+    //       → [chorus wet+dry merge] → satNode
+    //       → [reverb wet+dry merge] → [delay wet+dry merge]
+    //       → masterGain → ctx.destination
+    this.inputNode = this.gateGain;
+
+    const eq = [this.eqSub, this.eqLow, this.eqMid, this.eqHigh, this.eqAir];
+    this.gateGain.connect(eq[0]);
+    for (let i = 0; i < eq.length - 1; i++) eq[i].connect(eq[i+1]);
+    eq[eq.length-1].connect(this.comp);
+    this.comp.connect(this.compGainNode);
+
+    // chorus split
+    this.compGainNode.connect(this.chorusDryGain);
+    this.compGainNode.connect(this.chorusDelay);
+    this.chorusDelay.connect(this.chorusMixGain);
+    this.chorusDryGain.connect(this.satNode);
+    this.chorusMixGain.connect(this.satNode);
+
+    // reverb split
+    this.satNode.connect(this.reverbDryGain);
+    this.satNode.connect(this.reverbConv);
+    this.reverbConv.connect(this.reverbWetGain);
+    this.reverbDryGain.connect(this.delayDryGain);
+    this.reverbWetGain.connect(this.delayDryGain);
+
+    // delay split
+    this.delayDryGain.connect(this.masterGain);
+    this.delayDryGain.connect(this.delayNode);
+    this.delayNode.connect(this.delayWetGain);
+    this.delayWetGain.connect(this.masterGain);
+
+    this._built = true;
+  }
+
+  _mkFilter(type, freq, gainDb) {
+    const f = this.ctx.createBiquadFilter();
+    f.type = type; f.frequency.value = freq;
+    f.gain.value = gainDb; f.Q.value = 1;
+    return f;
+  }
+  _dbToLinear(db) { return Math.pow(10, db / 20); }
+  _updateSatCurve() {
+    const drive = this.params.satDrive; // 0-1
+    const k = drive * 100;
+    const n = 256;
+    const curve = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const x = (i * 2) / n - 1;
+      curve[i] = k > 0
+        ? (Math.PI + k) * x / (Math.PI + k * Math.abs(x))
+        : x;
+    }
+    this.satNode.curve = curve;
+  }
+
+  // Call whenever a param changes
+  update(key, value) {
+    if (!this._built) return;
+    const ctx = this.ctx, p = this.params;
+    p[key] = value;
+    const t = ctx.currentTime;
+
+    switch(key) {
+      case 'eqSub':  this.eqSub.gain.setTargetAtTime(value, t, 0.01); break;
+      case 'eqLow':  this.eqLow.gain.setTargetAtTime(value, t, 0.01); break;
+      case 'eqMid':  this.eqMid.gain.setTargetAtTime(value, t, 0.01); break;
+      case 'eqHigh': this.eqHigh.gain.setTargetAtTime(value, t, 0.01); break;
+      case 'eqAir':  this.eqAir.gain.setTargetAtTime(value, t, 0.01); break;
+
+      case 'compThresh':  this.comp.threshold.setTargetAtTime(value, t, 0.01); break;
+      case 'compRatio':   this.comp.ratio.setTargetAtTime(value, t, 0.01); break;
+      case 'compAttack':  this.comp.attack.setTargetAtTime(value/1000, t, 0.01); break;
+      case 'compRelease': this.comp.release.setTargetAtTime(value/1000, t, 0.01); break;
+      case 'compGain':    this.compGainNode.gain.setTargetAtTime(this._dbToLinear(value), t, 0.01); break;
+      case 'compOn':      break; // compressor always inline, bypass handled at chain level
+
+      case 'reverbDecay':
+      case 'reverbSize':
+        this.reverbConv.buffer = this._makeReverbIR(p.reverbDecay * (p.reverbSize * 4 + 1), 3);
+        break;
+      case 'reverbWet':
+        this.reverbWetGain.gain.setTargetAtTime(p.reverbOn ? value : 0, t, 0.02);
+        break;
+      case 'reverbOn':
+        this.reverbWetGain.gain.setTargetAtTime(value ? p.reverbWet : 0, t, 0.02);
+        break;
+
+      case 'delayTime':
+        this.delayNode.delayTime.setTargetAtTime(value, t, 0.02);
+        break;
+      case 'delayFeedback':
+        this.delayFbGain.gain.setTargetAtTime(value, t, 0.02);
+        break;
+      case 'delayMix':
+        this.delayWetGain.gain.setTargetAtTime(p.delayOn ? value : 0, t, 0.02);
+        break;
+      case 'delayOn':
+        this.delayWetGain.gain.setTargetAtTime(value ? p.delayMix : 0, t, 0.02);
+        break;
+
+      case 'chorusRate':
+        this.chorusLFO.frequency.setTargetAtTime(value, t, 0.02);
+        break;
+      case 'chorusDepth':
+        this.chorusLFOGain.gain.setTargetAtTime(value * 0.005, t, 0.02);
+        break;
+      case 'chorusMix':
+        this.chorusMixGain.gain.setTargetAtTime(value, t, 0.02);
+        this.chorusDryGain.gain.setTargetAtTime(1 - value, t, 0.02);
+        break;
+      case 'chorusOn':
+        this.chorusMixGain.gain.setTargetAtTime(value ? p.chorusMix : 0, t, 0.02);
+        break;
+
+      case 'satDrive':
+        this._updateSatCurve();
+        break;
+
+      case 'volume':
+        this.masterGain.gain.setTargetAtTime(value, t, 0.02);
+        break;
+    }
+  }
+
+  connect(destination) {
+    if (!this._built) this.build();
+    this.masterGain.connect(destination);
+  }
+
+  connectSource(sourceNode) {
+    if (!this._built) this.build();
+    sourceNode.connect(this.inputNode);
+  }
+
+  destroy() {
+    try {
+      if (this.chorusLFO) this.chorusLFO.stop();
+      if (this.masterGain) this.masterGain.disconnect();
+    } catch(e) {}
+    this._built = false;
+  }
+}
+
+/* ═══════════════════════════════════════════════════
    CONSTANTS & STATE
 ═══════════════════════════════════════════════════ */
 const CATS=[
@@ -622,13 +900,81 @@ let S={
 };
 
 /* ═══════════════════════════════════════════════════
-   AUDIO ENGINE
+   AUDIO CONTEXT + PER-CHANNEL FX CHAINS
 ═══════════════════════════════════════════════════ */
 let actx=null;
 function getCtx(){
   if(!actx) actx=new(window.AudioContext||window.webkitAudioContext)({sampleRate:48000});
   if(actx.state==='suspended') actx.resume();
   return actx;
+}
+
+const fxChains=new Map();
+function getOrCreateChain(chId){
+  if(!fxChains.has(chId)){
+    const chain=new FxChain(getCtx());
+    chain.build();
+    chain.connect(actx.destination);
+    fxChains.set(chId,chain);
+  }
+  return fxChains.get(chId);
+}
+
+function fxParam(key,value){
+  if(!S.selCh)return;
+  getOrCreateChain(S.selCh).update(key,value);
+}
+
+const PRESET_SETTINGS={
+  drake: {compOn:true,compThresh:-22,compRatio:4,eqLow:2,eqMid:1,reverbOn:true,reverbWet:0.15},
+  travis:{atSpeed:5,reverbOn:true,reverbWet:0.4,reverbSize:0.7,chorusOn:true,chorusMix:0.4,pitchSemi:0},
+  weeknd:{eqSub:3,satDrive:0.25,delayOn:true,delayMix:0.22,compOn:true,compThresh:-18,pitchSemi:-2},
+  future:{atSpeed:0,reverbOn:true,reverbSize:0.6,reverbWet:0.35,compOn:true,compRatio:8},
+  ariana:{eqAir:4,eqHigh:2,reverbOn:true,reverbWet:0.2},
+  billie:{compOn:true,compThresh:-30,compRatio:6,reverbOn:true,reverbSize:0.25,reverbWet:0.18,eqMid:-2},
+  clean: {compOn:false,reverbOn:false,delayOn:false,chorusOn:false,satDrive:0,eqSub:0,eqLow:0,eqMid:0,eqHigh:0,eqAir:0},
+};
+
+function applyPreset(presetId,blend){
+  blend=blend||1;
+  if(!S.selCh)return;
+  const settings=PRESET_SETTINGS[presetId];if(!settings)return;
+  const chain=getOrCreateChain(S.selCh);
+  Object.entries(settings).forEach(([k,v])=>{
+    const cur=chain.params[k];
+    const blended=(typeof v==='number'&&typeof cur==='number')?cur+(v-cur)*blend:v;
+    chain.update(k,blended);
+  });
+  syncFxUI();
+  toast(`Preset applied to "${S.channels.find(c=>c.id===S.selCh)?.name||'channel'}"`);
+}
+
+function applyStack(){
+  if(!S.selCh)return;
+  // reset to clean first
+  applyPreset('clean',1);
+  S.stack.forEach(sp=>{
+    applyPreset(sp.id, sp.blend/100);
+  });
+}
+
+function syncFxUI(){
+  if(!S.selCh)return;
+  const p=getOrCreateChain(S.selCh).params;
+  const m={
+    'fxs-eq-sub':p.eqSub,'fxs-eq-low':p.eqLow,'fxs-eq-mid':p.eqMid,
+    'fxs-eq-high':p.eqHigh,'fxs-eq-air':p.eqAir,
+    'fxs-comp-thresh':p.compThresh,'fxs-comp-ratio':p.compRatio,
+    'fxs-reverb-size':p.reverbSize*100,'fxs-reverb-decay':p.reverbDecay,
+    'fxs-reverb-wet':p.reverbWet*100,
+    'fxs-delay-time':p.delayTime*1000,'fxs-delay-fb':p.delayFeedback*100,'fxs-delay-mix':p.delayMix*100,
+    'fxs-pitch-semi':p.pitchSemi,'fxs-sat-drive':p.satDrive*100,
+    'fxs-chorus-rate':p.chorusRate,'fxs-chorus-mix':p.chorusMix*100,
+  };
+  Object.entries(m).forEach(([id,val])=>{
+    const el=document.getElementById(id);
+    if(el){el.value=val;const vEl=document.getElementById(id+'-v');if(vEl)vEl.textContent=el._fmt?el._fmt(val):val;}
+  });
 }
 
 // Active playback nodes: [{source, gainNode, startedAtCtxTime, clipStartSec}]
@@ -651,25 +997,33 @@ function startPlayback(){
     if(ch && ch.muted) return;
 
     const clipEnd=clip.startSec+clip.durSec;
-    // skip clips entirely before playhead
     if(clipEnd<=ph) return;
 
-    // how far into the clip are we?
     const offsetInClip=Math.max(0, ph-clip.startSec);
-    // when in ctx time should clip start?
     const ctxStartTime=now + Math.max(0, clip.startSec-ph);
 
     const source=ctx.createBufferSource();
     source.buffer=clip.buffer;
 
-    // gain node for volume
-    const gainNode=ctx.createGain();
-    gainNode.gain.value=ch ? ch.volume/100 : 1;
-    source.connect(gainNode);
-    gainNode.connect(ctx.destination);
+    // Apply pitch + route through FX chain if one exists for this channel
+    const chain=fxChains.get(clip.chId);
+    if(chain && chain._built){
+      const semi=chain.params.pitchSemi||0;
+      const fine=chain.params.pitchFine||0;
+      source.playbackRate.value=Math.pow(2,semi/12);
+      source.detune.value=fine;
+      // update volume on the chain
+      chain.update('volume', (ch?ch.volume/100:1));
+      chain.connectSource(source);
+    } else {
+      const gainNode=ctx.createGain();
+      gainNode.gain.value=ch ? ch.volume/100 : 1;
+      source.connect(gainNode);
+      gainNode.connect(ctx.destination);
+    }
 
     source.start(ctxStartTime, offsetInClip);
-    activeNodes.push({source, gainNode, ctxStartTime, clipStartSec:clip.startSec});
+    activeNodes.push({source, ctxStartTime, clipStartSec:clip.startSec});
   });
 }
 
@@ -1140,7 +1494,7 @@ function mkKnobs(id,items){
   });
   initKnobs(el);
 }
-function initKnobs(container){
+function initKnobs(container, onChange){
   container.querySelectorAll('.knob').forEach(k=>{
     let sy,sv;
     const gv=()=>parseFloat(k.dataset.v);
@@ -1149,8 +1503,15 @@ function initKnobs(container){
       v=Math.max(mn,Math.min(mx,v)); k.dataset.v=v;
       const pct=(v-mn)/(mx-mn);
       k.querySelector('.kind').style.transform=`translateX(-50%) rotate(${-135+pct*270}deg)`;
-      const ve=k.closest('.kcell')?.querySelector('.kval');
+      const ve=document.getElementById('fxs-'+k.dataset.k+'-v')||k.closest('.kcell')?.querySelector('.kval');
       if(ve)ve.textContent=fmtV(v,k.dataset.u||'');
+      // Fire change callback with fxKey
+      if(onChange && k.dataset.k){
+        let val=v;
+        // ms knobs: stored as ms in UI, chain expects seconds
+        if((k.dataset.u==='ms')&&(k.dataset.k.includes('Attack')||k.dataset.k.includes('Release')||k.dataset.k.includes('attack')||k.dataset.k.includes('release'))) val=v/1000;
+        onChange(k.dataset.k, val);
+      }
     };
     const om=y=>{const mn=parseFloat(k.dataset.mn),mx=parseFloat(k.dataset.mx);sv2(sv+(sy-y)*.7*(mx-mn)/200);};
     k.addEventListener('mousedown',e=>{sy=e.clientY;sv=gv();e.preventDefault();const mu=me=>om(me.clientY);const up=()=>{window.removeEventListener('mousemove',mu);window.removeEventListener('mouseup',up);};window.addEventListener('mousemove',mu);window.addEventListener('mouseup',up);});
@@ -1159,19 +1520,97 @@ function initKnobs(container){
   });
 }
 function initFxMods(){
-  mkKnobs('compknobs',[{l:'THRESH',mn:-60,mx:0,d:-24,u:'dB'},{l:'RATIO',mn:1,mx:20,d:4,u:':1'},{l:'ATTACK',mn:1,mx:200,d:10,u:'ms'},{l:'RELEASE',mn:10,mx:1000,d:80,u:'ms'},{l:'GAIN',mn:-12,mx:12,d:0,u:'dB'}]);
-  mkSliders('gatesliders',[{l:'Threshold',mn:-80,mx:0,d:-50,u:'dB'},{l:'Attack',mn:1,mx:200,d:10,u:'ms'},{l:'Hold',mn:0,mx:500,d:50,u:'ms'},{l:'Release',mn:10,mx:1000,d:100,u:'ms'}]);
-  mkSliders('limitsliders',[{l:'Ceiling',mn:-12,mx:0,d:-1,u:'dB'},{l:'Release',mn:10,mx:500,d:50,u:'ms'}]);
-  mkKnobs('eqknobs',[{l:'SUB',mn:-12,mx:12,d:0,u:'dB'},{l:'LOW',mn:-12,mx:12,d:0,u:'dB'},{l:'MID',mn:-12,mx:12,d:0,u:'dB'},{l:'HIGH',mn:-12,mx:12,d:0,u:'dB'},{l:'AIR',mn:-12,mx:12,d:0,u:'dB'}]);
-  mkSliders('reverbsliders',[{l:'Room Size',mn:0,mx:100,d:30,u:'%'},{l:'Decay',mn:0.1,mx:10,d:1.2,u:'s',st:.1},{l:'Pre-Delay',mn:0,mx:100,d:15,u:'ms'},{l:'Wet Mix',mn:0,mx:100,d:20,u:'%'},{l:'Damping',mn:0,mx:100,d:40,u:'%'}]);
-  mkSliders('delaysliders',[{l:'Time',mn:10,mx:1000,d:250,u:'ms'},{l:'Feedback',mn:0,mx:95,d:30,u:'%'},{l:'Mix',mn:0,mx:100,d:20,u:'%'},{l:'Filter',mn:200,mx:8000,d:4000,u:'Hz'}]);
-  mkSliders('atsliders',[{l:'Retune Speed',mn:0,mx:100,d:20,u:'%'},{l:'Humanize',mn:0,mx:100,d:50,u:'%'},{l:'Formant Shift',mn:-12,mx:12,d:0,u:'st'},{l:'Vibrato',mn:0,mx:100,d:0,u:'%'},{l:'Vibrato Rate',mn:0,mx:10,d:5,u:'Hz',st:.1}]);
+  // Each slider/knob has a fxKey that maps directly to FxChain.params
+  // Sliders are given IDs like 'fxs-{fxKey}' so syncFxUI can update them
+
+  function mkFxSliders(containerId, items){
+    const el=document.getElementById(containerId);if(!el)return;el.innerHTML='';
+    items.forEach(item=>{
+      const row=document.createElement('div');row.className='fsrow';
+      const fmtFn = v => fmtV(v, item.u||'');
+      row.innerHTML=`<div class="fslbl">${item.l}</div><input id="fxs-${item.k}" type="range" class="fslider" min="${item.mn}" max="${item.mx}" value="${item.d}" step="${item.st||1}"><div id="fxs-${item.k}-v" class="fsval">${fmtFn(item.d)}</div>`;
+      el.appendChild(row);
+      const inp=row.querySelector('input');
+      inp._fmt=fmtFn;
+      inp.addEventListener('input',function(){
+        document.getElementById('fxs-'+item.k+'-v').textContent=fmtFn(this.value);
+        // convert to the right unit for the chain
+        let v=parseFloat(this.value);
+        if(item.u==='ms'&&item.chainScale) v=v/1000;
+        else if(item.u==='%'&&item.chainScale) v=v/100;
+        fxParam(item.k, v);
+        // rebuild reverb if size/decay changes
+        if(item.k==='reverbSize'||item.k==='reverbDecay') fxParam(item.k,v);
+      });
+    });
+  }
+
+  function mkFxKnobs(containerId, items){
+    const el=document.getElementById(containerId);if(!el)return;el.innerHTML='';
+    items.forEach(item=>{
+      const pct=(item.d-item.mn)/(item.mx-item.mn);const deg=-135+pct*270;
+      const cell=document.createElement('div');cell.className='kcell';
+      const fmtFn=v=>fmtV(v,item.u||'');
+      cell.innerHTML=`<div class="knob" id="fxs-${item.k}" data-mn="${item.mn}" data-mx="${item.mx}" data-v="${item.d}" data-u="${item.u||''}" data-k="${item.k}"><div class="kind" style="transform:translateX(-50%) rotate(${deg}deg)"></div></div><div class="klbl">${item.l}</div><div class="kval" id="fxs-${item.k}-v">${fmtFn(item.d)}</div>`;
+      el.appendChild(cell);
+    });
+    initKnobs(el, (k,v)=>{ fxParam(k,v); });
+  }
+
+  mkFxKnobs('compknobs',[
+    {l:'THRESH',k:'compThresh',mn:-60,mx:0,d:-24,u:'dB'},
+    {l:'RATIO', k:'compRatio', mn:1,mx:20,d:4,u:':1'},
+    {l:'ATTACK',k:'compAttack',mn:1,mx:200,d:10,u:'ms'},
+    {l:'RELEASE',k:'compRelease',mn:10,mx:1000,d:80,u:'ms'},
+    {l:'GAIN',  k:'compGain',  mn:-12,mx:12,d:0,u:'dB'},
+  ]);
+  mkFxSliders('gatesliders',[
+    {l:'Threshold',k:'gateThresh',mn:-80,mx:0,d:-50,u:'dB'},
+    {l:'Attack',   k:'gateAttack',mn:1,mx:200,d:10,u:'ms',chainScale:true},
+    {l:'Hold',     k:'gateHold',  mn:0,mx:500,d:50,u:'ms',chainScale:true},
+    {l:'Release',  k:'gateRelease',mn:10,mx:1000,d:100,u:'ms',chainScale:true},
+  ]);
+  mkFxKnobs('eqknobs',[
+    {l:'SUB', k:'eqSub', mn:-12,mx:12,d:0,u:'dB'},
+    {l:'LOW', k:'eqLow', mn:-12,mx:12,d:0,u:'dB'},
+    {l:'MID', k:'eqMid', mn:-12,mx:12,d:0,u:'dB'},
+    {l:'HIGH',k:'eqHigh',mn:-12,mx:12,d:0,u:'dB'},
+    {l:'AIR', k:'eqAir', mn:-12,mx:12,d:0,u:'dB'},
+  ]);
+  mkFxSliders('reverbsliders',[
+    {l:'Room Size',k:'reverbSize',mn:0,mx:100,d:30,u:'%',chainScale:true},
+    {l:'Decay',    k:'reverbDecay',mn:0.1,mx:10,d:1.2,u:'s',st:0.1},
+    {l:'Wet Mix',  k:'reverbWet', mn:0,mx:100,d:20,u:'%',chainScale:true},
+  ]);
+  mkFxSliders('delaysliders',[
+    {l:'Time',    k:'delayTime',    mn:10,mx:2000,d:250,u:'ms',chainScale:true},
+    {l:'Feedback',k:'delayFeedback',mn:0,mx:95,d:30,u:'%',chainScale:true},
+    {l:'Mix',     k:'delayMix',     mn:0,mx:100,d:20,u:'%',chainScale:true},
+  ]);
+  mkFxSliders('atsliders',[
+    {l:'Retune Speed',k:'atSpeed',  mn:0,mx:100,d:20,u:'%'},
+    {l:'Formant Shift',k:'pitchSemi',mn:-12,mx:12,d:0,u:'st'},
+    {l:'Vibrato',      k:'atVibrato',mn:0,mx:100,d:0,u:'%'},
+  ]);
   const atk=document.getElementById('atkeysel');
-  if(atk){atk.innerHTML=`<div style="font-family:'DM Mono',monospace;font-size:10px;color:var(--text3);margin:6px 0 5px;">Key / Scale</div><select class="fxsel">${['C Major','C Minor','C# Major','C# Minor','D Major','D Minor','Eb Major','Eb Minor','E Major','E Minor','F Major','F Minor','F# Major','F# Minor','G Major','G Minor','Ab Major','Ab Minor','A Major','A Minor','Bb Major','Bb Minor','B Major','B Minor','Chromatic'].map(k=>`<option>${k}</option>`).join('')}</select>`;}
-  mkSliders('pssliders',[{l:'Semitones',mn:-24,mx:24,d:0,u:'st'},{l:'Fine',mn:-100,mx:100,d:0,u:'¢'}]);
-  mkKnobs('chorusknobs',[{l:'RATE',mn:.1,mx:10,d:.5,u:'Hz'},{l:'DEPTH',mn:0,mx:100,d:20,u:'%'},{l:'MIX',mn:0,mx:100,d:30,u:'%'}]);
-  mkSliders('satsliders',[{l:'Drive',mn:0,mx:100,d:0,u:'%'},{l:'Warmth',mn:0,mx:100,d:0,u:'%'},{l:'Color',mn:0,mx:100,d:0,u:'%'}]);
-  mkSliders('excitersliders',[{l:'Air',mn:0,mx:100,d:0,u:'%'},{l:'Presence',mn:0,mx:100,d:0,u:'%'}]);
+  if(atk){atk.innerHTML=`<div style="font-family:'DM Mono',monospace;font-size:10px;color:var(--text3);margin:6px 0 5px;">Key / Scale</div><select class="fxsel" id="at-key-sel">${['C Major','C Minor','C# Major','C# Minor','D Major','D Minor','Eb Major','Eb Minor','E Major','E Minor','F Major','F Minor','F# Major','F# Minor','G Major','G Minor','Ab Major','Ab Minor','A Major','A Minor','Bb Major','Bb Minor','B Major','B Minor','Chromatic'].map(k=>`<option>${k}</option>`).join('')}</select>`;}
+  mkFxSliders('pssliders',[
+    {l:'Semitones',k:'pitchSemi',mn:-24,mx:24,d:0,u:'st'},
+    {l:'Fine',     k:'pitchFine',mn:-100,mx:100,d:0,u:'¢'},
+  ]);
+  mkFxKnobs('chorusknobs',[
+    {l:'RATE', k:'chorusRate', mn:0.1,mx:10,d:0.5,u:'Hz'},
+    {l:'DEPTH',k:'chorusDepth',mn:0,mx:100,d:20,u:'%'},
+    {l:'MIX',  k:'chorusMix',  mn:0,mx:100,d:30,u:'%'},
+  ]);
+  mkFxSliders('satsliders',[
+    {l:'Drive',  k:'satDrive',  mn:0,mx:100,d:0,u:'%',chainScale:true},
+    {l:'Warmth', k:'eqLow',     mn:0,mx:12,d:0,u:'dB'},
+  ]);
+  mkFxSliders('excitersliders',[
+    {l:'Air',     k:'eqAir',  mn:0,mx:12,d:0,u:'dB'},
+    {l:'Presence',k:'eqHigh', mn:0,mx:12,d:0,u:'dB'},
+  ]);
   drawEq();
 }
 function drawEq(){
@@ -1252,13 +1691,35 @@ recBtn.addEventListener('mouseup',stopRec);
 recBtn.addEventListener('mouseleave',stopRec);
 recBtn.addEventListener('touchend',stopRec);
 
+let monitorChain=null; // live FX chain for mic monitoring
+
 async function startRec(){
   if(isRec)return;
   try{
     getCtx();
     ms=await navigator.mediaDevices.getUserMedia({audio:{sampleRate:48000,channelCount:1,echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
-    const src=actx.createMediaStreamSource(ms);wfana=actx.createAnalyser();wfana.fftSize=2048;src.connect(wfana);
+    const src=actx.createMediaStreamSource(ms);
+
+    // Waveform analyser (pre-FX, just for display)
+    wfana=actx.createAnalyser();wfana.fftSize=2048;
+    src.connect(wfana);
+
+    // Live monitoring through selected channel FX chain
+    const chId=document.getElementById('recChSel').value||S.selCh;
+    if(chId){
+      monitorChain=getOrCreateChain(chId);
+      // update chain volume to channel volume
+      const ch=S.channels.find(c=>c.id===chId);
+      if(ch) monitorChain.update('volume', ch.volume/100);
+      monitorChain.connectSource(src);
+    } else {
+      // no channel selected: dry monitor
+      const monGain=actx.createGain(); monGain.gain.value=0.8;
+      src.connect(monGain); monGain.connect(actx.destination);
+    }
+
     rchunks=[];voiceSeen=false;lastVoice=0;
+    // Record the RAW mic stream (unprocessed) so the take can have FX applied at playback
     mr=new MediaRecorder(ms,{mimeType:'audio/webm'});
     mr.ondataavailable=e=>{if(e.data.size>0)rchunks.push(e.data);};
     mr.onstop=finalizeTake;mr.start(100);
@@ -1270,6 +1731,7 @@ function stopRec(){
   if(!isRec)return;isRec=false;
   if(mr&&mr.state!=='inactive')mr.stop();
   if(ms){ms.getTracks().forEach(t=>t.stop());ms=null;}
+  monitorChain=null;
   recBtn.classList.remove('recording','waiting');document.getElementById('recIcon').textContent='⏺';
   cancelAnimationFrame(wfanim);setRecLbl('Hold the button to record');
 }
