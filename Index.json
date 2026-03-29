@@ -1,18 +1,97 @@
 {
   "timeBlocks": [
-    { "start": "09:00", "end": "09:40" },
-    { "start": "09:40", "end": "10:20" },
-    { "start": "10:20", "end": "11:00" },
-    { "start": "11:00", "end": "11:40" },
-    { "start": "11:40", "end": "12:15" },
-    { "start": "12:15", "end": "12:35" }
+    {
+      "start": "06:30",
+      "end": "07:15"
+    },
+    {
+      "start": "07:15",
+      "end": "08:00"
+    },
+    {
+      "start": "08:00",
+      "end": "08:45"
+    },
+    {
+      "start": "08:45",
+      "end": "09:15"
+    },
+    {
+      "start": "09:15",
+      "end": "10:00"
+    },
+    {
+      "start": "10:00",
+      "end": "10:45"
+    },
+    {
+      "start": "10:45",
+      "end": "11:30"
+    },
+    {
+      "start": "11:30",
+      "end": "12:15"
+    },
+    {
+      "start": "12:15",
+      "end": "12:30"
+    }
   ],
-
   "weeklySchedule": {
-    "1": ["Hadith", "Lfdhy", "Biology", "Math", "English", "Prayer"],
-    "2": ["Math", "PE", "Computer", "Money", "Biology", "Prayer"],
-    "3": ["Math", "Arabic", "chatgpt", "Physics", "Hadith", "Prayer"],
-    "4": ["Mechanical", "Arabic", "Math", "Geography", "English", "Prayer"],
-    "5": ["Math", "Arabic", "Geography", "English", "Physics", "Prayer"]
+    "1": [
+      "computer",
+      "Physics",
+      "Mayh",
+      "Recess",
+      "Hadith",
+      "English",
+      "Biology",
+      "Lafdhy",
+      "Prayer"
+    ],
+    "2": [
+      "Arabic",
+      "History",
+      "Physics",
+      "Recess",
+      "English",
+      "PE",
+      "Math",
+      "Step",
+      "Prayer"
+    ],
+    "3": [
+      "Arabic",
+      "Money",
+      "Kmy",
+      "Recess",
+      "Physics",
+      "PE",
+      "English",
+      "Math",
+      "Prayer"
+    ],
+    "4": [
+      "Computer",
+      "Biology",
+      "History",
+      "Recess",
+      "Math",
+      "Tamkeen",
+      "Mechanical",
+      "English",
+      "Prayer"
+    ],
+    "5": [
+      "Computer",
+      "Arabic",
+      "Money",
+      "Recess",
+      "Hadith",
+      "Math",
+      "History",
+      "English",
+      "Prayer"
+    ]
   }
 }
